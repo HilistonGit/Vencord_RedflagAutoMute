@@ -25,24 +25,29 @@ module.exports = class RedflagAutoMute {
     start() {
         this.diagnostics = new Diagnostics(BdApi);
         this.diagnostics.record("start");
-        try { this.startCore(); } catch(error) {this.diagnostics.record("runtime",error);throw error;}
+        const storage=this.storage=new (require("./storage.cjs").Storage)(BdApi.Plugins.folder);
+        return storage.load().then(data=>{
+            if(this.storage!==storage)return;
+            this.config=data.config;
+            this.accounts=data.accounts;
+            this.startCore();
+            if(storage.restored)BdApi.UI.showToast("Redflag восстановил настройки из резервной копии");
+        }).catch(error=>{this.diagnostics.record("runtime",error);this.error(error);});
     }
     startCore() {
         this.running = true;
         this.epoch = (this.epoch || 0) + 1;
-        this.config = BdApi.Data.load(NAME, "config") || DEFAULT_CONFIG;
-        this.accounts = BdApi.Data.load(NAME, "accounts") || {};
         this.status = "Настройте Firebase и войдите";
         this.versions = {};
         BdApi.DOM?.addStyle(NAME, '.rfam-blocked { outline: 3px solid #ed4245 !important; outline-offset: -3px !important; } [class*="voiceUser_"].rfam-blocked { border-radius: var(--radius-sm, 6px) !important; } [data-call-tile].rfam-blocked::after { content: ""; position: absolute; inset: 0; z-index: 100; pointer-events: none; border-radius: inherit; box-shadow: inset 0 0 0 3px #ed4245; } img.rfam-blocked { border-radius: 50%; outline-offset: 1px !important; }');
         if (typeof document !== "undefined") this.highlights = new Highlights(BdApi, document);
         this.unpatches = ["user-context", "user-profile", "user-profile-overflow-menu"].map(nav =>
             BdApi.ContextMenu.patch(nav, (tree, props) => this.patchMenu(tree, props)));
-        try { this.runtimeHealth = createRuntimeHealth("2.0.7"); this.runtimeHealth.pulse(); } catch { /* Optional local maintenance signal. */ }
+        try { this.runtimeHealth = createRuntimeHealth("2.0.8"); this.runtimeHealth.pulse(); } catch { /* Optional local maintenance signal. */ }
         this.tick();
         this.timer = setInterval(() => this.tick(), 1000);
     }
-    save() { BdApi.Data.save(NAME, "accounts", this.accounts); }
+    save() { return this.storage?.save(this.config,this.accounts).catch(error=>this.error(error)); }
     error(error) {
         this.diagnostics?.record("runtime",error);
         this.status = error.message || String(error);
@@ -320,7 +325,15 @@ module.exports = class RedflagAutoMute {
             { id: "rfam-mute", label: "Всегда мутить лично мне", action: () => this.override(uid, "mute") },
             { id: "rfam-follow", label: "Следовать правилам групп", action: () => this.override(uid, null) }
         ];
-        for (const group of this.account.groups.filter(g => g.enabled)) {
+        const enabled = this.account.groups.filter(g => g.enabled);
+        if (!enabled.length) {
+            const label = !this.account.session ? "Войти и вернуть флажки" :
+                this.account.groups.length ? "Включить группу" : "Открыть мои группы";
+            items.push({id:"rfam-open-settings",label,action:() =>
+                BdApi.UI.showConfirmationModal("Redflag", this.getSettingsPanel(),
+                    {confirmText:"Закрыть",cancelText:null})});
+        }
+        for (const group of enabled) {
             items.push({ id: `rfam-group-${group.id}`, type: "submenu", label: group.name, items: [
                 { id: "rfam-red", label: this.flagLabel("Красная карточка", "#ed4245"), action: () => this.operation(() => this.setCard(group.id, uid, "red")) },
                 { id: "rfam-yellow", label: this.flagLabel("Жёлтая карточка", "#fee75c"), action: () => this.operation(() => this.setCard(group.id, uid, "yellow")) },
@@ -339,6 +352,7 @@ module.exports = class RedflagAutoMute {
         return BdApi.React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 8 } }, this.flagIcon(color), text);
     }
     stop() {
+        if(!this.running){this.storage=null;return;}
         try { this.runtimeHealth?.pulse("stopped"); } catch {}
         this.runtimeHealth = null;
         this.running = false;
@@ -373,10 +387,9 @@ module.exports = class RedflagAutoMute {
         const next = validateConfig(config);
         if (next.apiKey === this.config.apiKey && next.databaseURL === this.config.databaseURL) return;
         this.config = next;
-        BdApi.Data.save(NAME, "config", this.config);
         this.epoch++;
         this.account.groups = []; this.account.cache = {};
-        this.save(); this.makeClient(); this.apply();
+        this.makeClient(); this.save(); this.apply();
         this.status = "Firebase настроен";
     }
 };

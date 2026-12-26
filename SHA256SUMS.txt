@@ -1,1 +1,1 @@
-f1e44aff486394a7b3cfcaf8338ba6e3182064710d294ac64fc34d6b3dd3dd62  dist/RedflagAutoMute.plugin.js
+ba849690e458715f8e82ab4b3a6117b825069ed58e387c5985e5799b547c16aa  dist/RedflagAutoMute.plugin.js

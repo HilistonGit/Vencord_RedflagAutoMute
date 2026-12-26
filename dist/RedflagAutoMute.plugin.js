@@ -1,7 +1,7 @@
 /**
  * @name RedflagAutoMute
  * @author RedflagAutoMute contributors
- * @version 2.0.7
+ * @version 2.0.8
  * @description Муть токсичных людей вместе с друзьями.
  */
 "use strict";
@@ -325,6 +325,112 @@ class FirebaseClient {
 }
 
 module.exports = { FirebaseClient, validateConfig };
+
+},
+"./storage.cjs": (module, exports, require) => {
+"use strict";
+const {validateConfig}=require("./firebase.cjs");
+const utf=s=>new TextEncoder().encode(s);
+const digest=async s=>Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",utf(s))),b=>b.toString(16).padStart(2,"0")).join("");
+const object=x=>x && typeof x==="object" && !Array.isArray(x);
+function validate(data){
+    if(!object(data)||!object(data.accounts)||!object(data.config))throw Error("Повреждены настройки Redflag");
+    if(Object.keys(data.config).length)validateConfig(data.config);
+    for(const a of Object.values(data.accounts)){
+        if(!object(a)||!Array.isArray(a.groups)||!object(a.cache)||!object(a.overrides)||
+           a.groups.some(g=>!g||typeof g.id!=="string"||typeof g.enabled!=="boolean"))throw Error("Повреждены данные групп");
+    }
+}
+function openDB(name){
+    return new Promise((resolve,reject)=>{
+        const req=indexedDB.open(name,1);
+        req.onupgradeneeded=()=>req.result.createObjectStore("state");
+        req.onsuccess=()=>resolve(req.result);
+        req.onerror=()=>reject(req.error);
+    });
+}
+class Storage {
+    constructor(folder,name="RedflagAutoMute-v1"){
+        this.fs=require("fs");
+        this.file=require("path").join(folder,"RedflagAutoMute.config.json");
+        this.name=name;
+        this.queue=Promise.resolve();
+    }
+    transaction(write){
+        return new Promise((resolve,reject)=>{
+            const tx=this.db.transaction("state",write?"readwrite":"readonly");
+            const store=tx.objectStore("state");
+            const reads={};
+            if(write)for(const [k,v] of Object.entries(write))store.put(v,k);
+            else for(const k of ["key","vault","head","copy0","copy1","copy2"])reads[k]=store.get(k);
+            tx.onabort=()=>reject(tx.error||Error("Ошибка хранилища Redflag"));
+            tx.oncomplete=()=>resolve(Object.fromEntries(Object.entries(reads).map(([k,r])=>[k,r.result])));
+        });
+    }
+    replace(text){
+        const tmp=this.file+".new";
+        this.fs.writeFileSync(tmp,text,"utf8");
+        this.fs.renameSync(tmp,this.file);
+    }
+    async load(){
+        this.db=await openDB(this.name);
+        const state=await this.transaction();
+        this.key=state.key||await crypto.subtle.generateKey({name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+        let raw=null;
+        if(this.fs.existsSync(this.file))raw=this.fs.readFileSync(this.file,"utf8");
+        if(state.head===undefined){
+            const data=raw===null?{config:{},accounts:{}}:JSON.parse(raw.replace(/^\uFEFF/,""));
+            if(!object(data))throw Error("Повреждён конфиг Redflag");
+            data.config??={};data.accounts??={};
+            validate(data);
+            this.head=-1;
+            await this.save(data.config,data.accounts);
+            return data;
+        }
+        let data;
+        for(let i=0;i<3;i++){
+            const slot=(state.head+3-i)%3, copy=state["copy"+slot];
+            if(!copy||await digest(copy.text)!==copy.hash)continue;
+            try{const parsed=JSON.parse(copy.text);validate(parsed);data=parsed;this.head=slot;this.last=copy.text;break;}catch{}
+        }
+        if(!data)throw Error("Нет исправных резервных копий Redflag");
+        const plain=await crypto.subtle.decrypt({name:"AES-GCM",iv:state.vault.iv},this.key,state.vault.bytes);
+        const sessions=JSON.parse(new TextDecoder().decode(plain));
+        for(const [id,a] of Object.entries(data.accounts)){
+            const saved=sessions[id];
+            if(saved && saved.project===data.config.databaseURL && saved.session.uid===a.firebaseUid)a.session=saved.session;
+        }
+        if(raw!==this.last){this.replace(this.last);this.restored=true;}
+        return data;
+    }
+    save(config,accounts){
+        validate({config,accounts});
+        const clean={},sessions={};
+        for(const [id,a] of Object.entries(accounts)){
+            const {session,...rest}=a;
+            clean[id]=rest;
+            if(session && a.project===config.databaseURL && session.uid===a.firebaseUid)sessions[id]={project:a.project,session};
+        }
+        const text=JSON.stringify({config,accounts:clean}),secret=JSON.stringify(sessions);
+        const commit=async()=>{
+            const iv=crypto.getRandomValues(new Uint8Array(12));
+            const bytes=await crypto.subtle.encrypt({name:"AES-GCM",iv},this.key,utf(secret));
+            const changes={vault:{iv,bytes}};
+            if(text!==this.last){
+                changes.head=(this.head+1)%3;
+                changes["copy"+changes.head]={text,hash:await digest(text)};
+            }
+            if(this.head===-1)changes.key=this.key;
+            await this.transaction(changes);
+            if(changes.head!==undefined){
+                this.head=changes.head;this.last=text;this.replace(text);
+            }
+        };
+        this.queue=this.queue.catch(()=>{}).then(commit);
+        return this.queue;
+    }
+}
+module.exports={Storage};
 
 },
 "./transport.cjs": (module, exports, require) => {
@@ -705,7 +811,7 @@ class Diagnostics {
         const kind=['Error','TypeError','ReferenceError','RangeError','SyntaxError'].includes(error?.name)?error.name:'none';
         // Never persist messages, arbitrary stack text, URLs or user-provided values.
         const frames=[...String(error?.stack||'').matchAll(/RedflagAutoMute\.plugin\.js:(\d{1,7}):(\d{1,7})/g)].slice(0,6).map(m=>`${m[1]}:${m[2]}`).join(',');
-        const item={event,kind,frames,at:this.clock(),plugin:'2.0.7',betterdiscord:version(this.api.version),react:version(this.api.React?.version),discord:version(globalThis.DiscordNative?.app?.getVersion?.())};
+        const item={event,kind,frames,at:this.clock(),plugin:'2.0.8',betterdiscord:version(this.api.version),react:version(this.api.React?.version),discord:version(globalThis.DiscordNative?.app?.getVersion?.())};
         const prev=this.entries[this.entries.length-1];
         if(prev&&prev.event===event&&prev.kind===kind&&prev.frames===frames&&item.at-prev.at<60000)return;
         this.entries.push(item);this.entries=this.entries.slice(-20);this.serial++;
@@ -770,7 +876,7 @@ function settingsPanel(plugin, parseInvite) {
         const [tab, setTab] = R.useState(plugin.account?.session ? "groups" : "connect");
         const [selected, select] = R.useState(null);
         const [flow, setFlow] = R.useState(null);
-        const [accountMode,setAccountMode]=R.useState("register");
+        const [accountMode,setAccountMode]=R.useState(plugin.client && !plugin.pendingInvite ? "login" : "register");
         const [form, setForm] = R.useState({});
         const [busy, setBusy] = R.useState(false);
         const [transfer,setTransfer]=R.useState(null);
@@ -953,24 +1059,29 @@ module.exports = class RedflagAutoMute {
     start() {
         this.diagnostics = new Diagnostics(BdApi);
         this.diagnostics.record("start");
-        try { this.startCore(); } catch(error) {this.diagnostics.record("runtime",error);throw error;}
+        const storage=this.storage=new (require("./storage.cjs").Storage)(BdApi.Plugins.folder);
+        return storage.load().then(data=>{
+            if(this.storage!==storage)return;
+            this.config=data.config;
+            this.accounts=data.accounts;
+            this.startCore();
+            if(storage.restored)BdApi.UI.showToast("Redflag восстановил настройки из резервной копии");
+        }).catch(error=>{this.diagnostics.record("runtime",error);this.error(error);});
     }
     startCore() {
         this.running = true;
         this.epoch = (this.epoch || 0) + 1;
-        this.config = BdApi.Data.load(NAME, "config") || DEFAULT_CONFIG;
-        this.accounts = BdApi.Data.load(NAME, "accounts") || {};
         this.status = "Настройте Firebase и войдите";
         this.versions = {};
         BdApi.DOM?.addStyle(NAME, '.rfam-blocked { outline: 3px solid #ed4245 !important; outline-offset: -3px !important; } [class*="voiceUser_"].rfam-blocked { border-radius: var(--radius-sm, 6px) !important; } [data-call-tile].rfam-blocked::after { content: ""; position: absolute; inset: 0; z-index: 100; pointer-events: none; border-radius: inherit; box-shadow: inset 0 0 0 3px #ed4245; } img.rfam-blocked { border-radius: 50%; outline-offset: 1px !important; }');
         if (typeof document !== "undefined") this.highlights = new Highlights(BdApi, document);
         this.unpatches = ["user-context", "user-profile", "user-profile-overflow-menu"].map(nav =>
             BdApi.ContextMenu.patch(nav, (tree, props) => this.patchMenu(tree, props)));
-        try { this.runtimeHealth = createRuntimeHealth("2.0.7"); this.runtimeHealth.pulse(); } catch { /* Optional local maintenance signal. */ }
+        try { this.runtimeHealth = createRuntimeHealth("2.0.8"); this.runtimeHealth.pulse(); } catch { /* Optional local maintenance signal. */ }
         this.tick();
         this.timer = setInterval(() => this.tick(), 1000);
     }
-    save() { BdApi.Data.save(NAME, "accounts", this.accounts); }
+    save() { return this.storage?.save(this.config,this.accounts).catch(error=>this.error(error)); }
     error(error) {
         this.diagnostics?.record("runtime",error);
         this.status = error.message || String(error);
@@ -1248,7 +1359,15 @@ module.exports = class RedflagAutoMute {
             { id: "rfam-mute", label: "Всегда мутить лично мне", action: () => this.override(uid, "mute") },
             { id: "rfam-follow", label: "Следовать правилам групп", action: () => this.override(uid, null) }
         ];
-        for (const group of this.account.groups.filter(g => g.enabled)) {
+        const enabled = this.account.groups.filter(g => g.enabled);
+        if (!enabled.length) {
+            const label = !this.account.session ? "Войти и вернуть флажки" :
+                this.account.groups.length ? "Включить группу" : "Открыть мои группы";
+            items.push({id:"rfam-open-settings",label,action:() =>
+                BdApi.UI.showConfirmationModal("Redflag", this.getSettingsPanel(),
+                    {confirmText:"Закрыть",cancelText:null})});
+        }
+        for (const group of enabled) {
             items.push({ id: `rfam-group-${group.id}`, type: "submenu", label: group.name, items: [
                 { id: "rfam-red", label: this.flagLabel("Красная карточка", "#ed4245"), action: () => this.operation(() => this.setCard(group.id, uid, "red")) },
                 { id: "rfam-yellow", label: this.flagLabel("Жёлтая карточка", "#fee75c"), action: () => this.operation(() => this.setCard(group.id, uid, "yellow")) },
@@ -1267,6 +1386,7 @@ module.exports = class RedflagAutoMute {
         return BdApi.React.createElement("span", { style: { display: "flex", alignItems: "center", gap: 8 } }, this.flagIcon(color), text);
     }
     stop() {
+        if(!this.running){this.storage=null;return;}
         try { this.runtimeHealth?.pulse("stopped"); } catch {}
         this.runtimeHealth = null;
         this.running = false;
@@ -1301,10 +1421,9 @@ module.exports = class RedflagAutoMute {
         const next = validateConfig(config);
         if (next.apiKey === this.config.apiKey && next.databaseURL === this.config.databaseURL) return;
         this.config = next;
-        BdApi.Data.save(NAME, "config", this.config);
         this.epoch++;
         this.account.groups = []; this.account.cache = {};
-        this.save(); this.makeClient(); this.apply();
+        this.makeClient(); this.save(); this.apply();
         this.status = "Firebase настроен";
     }
 };

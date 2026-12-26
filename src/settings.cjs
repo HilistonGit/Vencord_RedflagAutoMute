@@ -29,7 +29,7 @@ function settingsPanel(plugin, parseInvite) {
         const [tab, setTab] = R.useState(plugin.account?.session ? "groups" : "connect");
         const [selected, select] = R.useState(null);
         const [flow, setFlow] = R.useState(null);
-        const [accountMode,setAccountMode]=R.useState("register");
+        const [accountMode,setAccountMode]=R.useState(plugin.client && !plugin.pendingInvite ? "login" : "register");
         const [form, setForm] = R.useState({});
         const [busy, setBusy] = R.useState(false);
         const [transfer,setTransfer]=R.useState(null);
